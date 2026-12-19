@@ -37,8 +37,6 @@ from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional
 
 import httpx
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 logger = logging.getLogger("tweekit-mcp.cgn-settle")
 
@@ -51,6 +49,7 @@ DEFAULT_PHI_FIXED = 100_000  # 10% in 1e6 fixed-point scale
 DEFAULT_LOCAL_AMOUNT = 1
 DEFAULT_EXTERNAL_AMOUNT = 100
 DEFAULT_TIMEOUT_SECONDS = 8.0
+MAX_PENDING_TASKS = 256
 
 _BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 _BECH32_GEN = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
@@ -151,11 +150,15 @@ def load_ed25519_private_key(
     *,
     privkey_hex: Optional[str] = None,
     key_file: Optional[str] = None,
-) -> tuple[Ed25519PrivateKey, bytes, str]:
+) -> tuple[Any, bytes, str]:
     """Load an Ed25519 private key from hex or a CGN key JSON file.
 
+    Lazily imports ``cryptography`` so ``server.py`` starts cleanly even on
+    platforms where ``cryptography`` is absent when settlement is disabled.
     Returns ``(private_key, pubkey_32_bytes, cgn_bech32_address)``.
     """
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
     raw_hex = (privkey_hex or "").strip()
     file_address: Optional[str] = None
 
@@ -196,7 +199,7 @@ def load_ed25519_private_key(
 
 def sign_cgn_tx(
     *,
-    priv_key: Ed25519PrivateKey,
+    priv_key: Any,
     pubkey_bytes: bytes,
     chain_id: str,
     tx_type: str,
@@ -508,17 +511,25 @@ class CGNSettlementClient:
                         nonce=nonce,
                         payload=payload,
                     )
+                    # Pre-serialize compact canonical JSON so transmitted payload bytes
+                    # match the exact SHA-256 preimage hashed in sign_cgn_tx regardless of httpx version.
+                    envelope_bytes = json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
-                    resp = await client.post(endpoint, json=envelope)
+                    resp = await client.post(
+                        endpoint,
+                        content=envelope_bytes,
+                        headers={"Content-Type": "application/json"},
+                    )
                     body: Dict[str, Any]
                     try:
-                        body = resp.json()
+                        parsed = resp.json()
+                        body = parsed if isinstance(parsed, dict) else {"raw": resp.text}
                     except Exception:
                         body = {"raw": resp.text}
 
-                    if resp.status_code == 200 and body.get("ok") is not False:
+                    tx_hash = body.get("tx_hash") or body.get("hash")
+                    if resp.status_code == 200 and body.get("ok") is True and bool(tx_hash):
                         self._nonces[payer_addr] = nonce + 1
-                        tx_hash = body.get("tx_hash") or body.get("hash")
                         block_height = body.get("height") or body.get("block_height")
                         receipt = SettlementReceipt(
                             ok=True,
@@ -622,6 +633,15 @@ class CGNSettlementClient:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            return None
+
+        if len(self._pending_tasks) >= MAX_PENDING_TASKS:
+            logger.warning(
+                "CGN settlement backlog full (%d pending tasks); dropping settlement for %s->%s",
+                len(self._pending_tasks),
+                inext,
+                outfmt,
+            )
             return None
 
         task = loop.create_task(
