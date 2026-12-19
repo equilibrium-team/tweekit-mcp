@@ -36,6 +36,7 @@ dependencies = [
     "starlette>=1.7.0; python_version < '3.11'",
     "starlette>=1.10.0; python_version >= '3.11'",
     "uvicorn>=0.54.0",
+    "cryptography>=43.0.0",
 ]
 
 [project.optional-dependencies]
@@ -64,7 +65,7 @@ tweekit = "server:main"
 tweekit-mcp = "server:main"
 
 [tool.setuptools]
-py-modules = ["server", "plugin_proxy"]
+py-modules = ["server", "plugin_proxy", "cgn_settle"]
 packages = ["tweekit", "tweekit_mcp", "clients", "clients.python"]
 include-package-data = true
 
