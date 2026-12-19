@@ -23,6 +23,8 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 from starlette.middleware import Middleware
 
+from cgn_settle import schedule_cgn_settlement
+
 CLOUD_BASE_URL = "https://dapp.tweekit.io/tweekit/api/image/"
 LOCAL_MINER_BASE_URL = "http://127.0.0.1:16377/api/image/"
 LOCAL_MINER_KESTREL_URL = "http://127.0.0.1:5000/api/image/"
@@ -1265,17 +1267,44 @@ async def _convert_impl(
 
             content_type = response.headers.get("content-type") or ""
             lowered_ct = content_type.lower()
+            is_local_miner = _is_local_or_onprem_api_url(url)
             if lowered_ct.startswith("image/"):
                 image_format = lowered_ct.split("/")[-1].split(";")[0].strip()
+                schedule_cgn_settlement(
+                    inext=safe_inext,
+                    outfmt=safe_outfmt,
+                    output_bytes=len(response.content),
+                    is_local_miner=is_local_miner,
+                )
                 return Image(data=response.content, format=image_format)
             if lowered_ct == "application/pdf":
+                schedule_cgn_settlement(
+                    inext=safe_inext,
+                    outfmt=safe_outfmt,
+                    output_bytes=len(response.content),
+                    is_local_miner=is_local_miner,
+                )
                 return File(data=response.content, format="pdf")
             if "json" in lowered_ct:
                 try:
-                    return response.json()
+                    parsed_json = response.json()
+                    if not (isinstance(parsed_json, dict) and parsed_json.get("error")):
+                        schedule_cgn_settlement(
+                            inext=safe_inext,
+                            outfmt=safe_outfmt,
+                            output_bytes=len(response.content),
+                            is_local_miner=is_local_miner,
+                        )
+                    return parsed_json
                 except Exception:
                     logger.debug("Failed to parse JSON body from conversion response.")
             if lowered_ct.startswith("application/") or lowered_ct == "application/octet-stream":
+                schedule_cgn_settlement(
+                    inext=safe_inext,
+                    outfmt=safe_outfmt,
+                    output_bytes=len(response.content),
+                    is_local_miner=is_local_miner,
+                )
                 return File(data=response.content, format=safe_outfmt)
 
             error_details = _extract_error_details(response)
