@@ -49,6 +49,13 @@ DEFAULT_PHI_FIXED = 100_000  # 10% in 1e6 fixed-point scale
 DEFAULT_LOCAL_AMOUNT = 1
 DEFAULT_EXTERNAL_AMOUNT = 100
 DEFAULT_TIMEOUT_SECONDS = 8.0
+# cgn-chain's commit-mode broadcast waits up to 20 s for the block (rpc_server.go BroadcastTxCommit ctx).
+# The broadcast request must outlast that wait, or a transfer that commits is reported as failed.
+BROADCAST_COMMIT_WAIT_SECONDS = 20.0
+BROADCAST_TIMEOUT_SECONDS = BROADCAST_COMMIT_WAIT_SECONDS + 10.0
+# Transport errors raised before the request reaches the node: the transaction was not sent.
+_NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
+                    httpx.UnsupportedProtocol, httpx.LocalProtocolError)
 MAX_PENDING_TASKS = 256
 
 _BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
@@ -319,7 +326,8 @@ class CGNSettleConfig:
 @dataclass
 class SettlementReceipt:
     ok: bool
-    executed: bool
+    # True: committed. False: not sent or rejected. None: sent but no answer, so the outcome is unknown.
+    executed: Optional[bool]
     mode: str
     tier: str
     chain_id: str
@@ -515,11 +523,44 @@ class CGNSettlementClient:
                     # match the exact SHA-256 preimage hashed in sign_cgn_tx regardless of httpx version.
                     envelope_bytes = json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
-                    resp = await client.post(
-                        endpoint,
-                        content=envelope_bytes,
-                        headers={"Content-Type": "application/json"},
-                    )
+                    try:
+                        resp = await client.post(
+                            endpoint,
+                            content=envelope_bytes,
+                            headers={"Content-Type": "application/json"},
+                            timeout=max(cfg.timeout_seconds, BROADCAST_TIMEOUT_SECONDS),
+                        )
+                    except _NOT_SENT_ERRORS:
+                        raise
+                    except httpx.TransportError as exc:
+                        # The signed tx reached the node but no answer came back (read timeout, dropped
+                        # connection). It may still commit, so do not claim it failed. Drop the cached
+                        # nonce so the next settlement reads the committed nonce from the chain.
+                        self._nonces.pop(payer_addr, None)
+                        receipt = SettlementReceipt(
+                            ok=False,
+                            executed=None,
+                            mode=cfg.mode,
+                            tier=tier,
+                            chain_id=cfg.chain_id,
+                            rpc_url=cfg.rpc_url,
+                            payer=payer_addr,
+                            provider=cfg.provider_address,
+                            denom=denom,
+                            amount=amount,
+                            settlement_id=settlement_id,
+                            inext=inext,
+                            outfmt=outfmt,
+                            output_bytes=output_bytes,
+                            error=(
+                                f"Outcome unknown: broadcast with nonce {nonce} was sent but no response arrived "
+                                f"({type(exc).__name__}: {exc}); the transaction may still commit"
+                            ),
+                            timestamp=now,
+                        )
+                        self._recent.append(receipt)
+                        logger.warning("CGN %s settlement outcome unknown (%s): %s", cfg.mode, tier, receipt.error)
+                        return receipt
                     body: Dict[str, Any]
                     try:
                         parsed = resp.json()

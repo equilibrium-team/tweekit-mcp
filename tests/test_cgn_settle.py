@@ -225,6 +225,56 @@ async def test_rpc_failure_is_non_blocking_and_honest():
     assert "simulated RPC outage" in (receipt.error or "")
 
 
+def _transfer_config(seed_hex: str, provider_addr: str, **overrides: Any) -> "cgn_settle.CGNSettleConfig":
+    values: Dict[str, Any] = dict(
+        enabled=True,
+        rpc_url="https://rpc.testnet.cpucoin.io",
+        chain_id="cgn-testnet-1",
+        mode="transfer",
+        privkey_hex=seed_hex,
+        key_file=None,
+        provider_address=provider_addr,
+        resource_denom="uvpu",
+        phi_fixed=100_000,
+        external_enablement=False,
+        local_amount=1,
+        external_amount=100,
+        policy_series="",
+    )
+    values.update(overrides)
+    return cgn_settle.CGNSettleConfig(**values)
+
+
+@pytest.mark.asyncio
+async def test_read_timeout_after_send_is_unknown_not_failed_and_drops_cached_nonce():
+    seed_hex, _, payer_addr = _generate_test_keypair()
+    _, _, provider_addr = _generate_test_keypair()
+    balance_reads = 0
+    broadcast_timeouts: List[Any] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal balance_reads
+        if request.url.path == "/balances":
+            balance_reads += 1
+            return httpx.Response(200, json={"address": payer_addr, "account_nonce": 4, "balances": {}})
+        broadcast_timeouts.append(request.extensions.get("timeout"))
+        raise httpx.ReadTimeout("block took longer than the client waited", request=request)
+
+    settle_client = cgn_settle.CGNSettlementClient(config=_transfer_config(seed_hex, provider_addr))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        receipt = await settle_client.settle_conversion(
+            inext="png", outfmt="jpg", output_bytes=100, http_client=http_client
+        )
+        assert receipt.ok is False
+        assert receipt.executed is None
+        assert "Outcome unknown" in (receipt.error or "")
+        assert payer_addr not in settle_client._nonces
+        # The broadcast waits longer than the chain's 20 s commit window.
+        assert broadcast_timeouts[0]["read"] >= cgn_settle.BROADCAST_TIMEOUT_SECONDS > 20
+        await settle_client.settle_conversion(inext="png", outfmt="jpg", output_bytes=100, http_client=http_client)
+        assert balance_reads == 2  # the next settlement re-read the committed nonce from the chain
+
+
 @pytest.mark.asyncio
 async def test_server_convert_impl_schedules_cgn_settlement(monkeypatch):
     scheduled: List[Dict[str, Any]] = []
